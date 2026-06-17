@@ -496,7 +496,66 @@ class HybridST(nn.Module):
 EDGE_FEATURE_DIM = 6  # [dx, dy, distance, dvx, dvy, closing_speed] per ordered pair
 
 
-def build_adjacency_torch(side: Tensor, bc: Tensor, topology: str) -> Tensor:
+def _knn_adj(pos: Tensor, side: Tensor, k: int, cross: bool, same: bool) -> Tensor:
+    '''
+    knn topology help feature to construct knn adjacency matrix
+
+    Args:
+        pos: (B, N, 2) player coords
+        side: (B, N) team indicator (+1 = off, -1 = def)
+        k: number of nearest neighbors to connect
+        cross: allow opponent connections
+        same: allow teammate connections
+
+    Return:
+        adj: (B, N, N) boolean adjacency matrix
+            adj[b, i, j] = True if player i is connected to player j
+    '''
+    B, N, _ = pos.shape
+    diff = pos.unsqueeze(2) - pos.unsqueeze(1)
+    dist2 = (diff ** 2).sum(-1)
+
+    INF = float('inf')
+    same_team = (side.unsqueeze(2) * side.unsqueeze(1)) > 0
+    opp_team  = ~same_team
+
+    adj = torch.zeros(B, N, N, dtype=torch.bool, device=pos.device)
+
+    if same and cross:
+        # knn_hybrid: k nearest same + k nearest cross
+        d_same = dist2.masked_fill(~same_team, INF)
+        d_same.diagonal(dim1=1, dim2=2).fill_(INF)
+        adj.scatter_(2, d_same.topk(k, dim=-1, largest=False).indices, True)
+
+        d_cross = dist2.masked_fill(~opp_team, INF)
+        adj.scatter_(2, d_cross.topk(k, dim=-1, largest=False).indices, True)
+
+    elif same:
+        d_same = dist2.masked_fill(~same_team, INF)
+        d_same.diagonal(dim1=1, dim2=2).fill_(INF)
+        adj.scatter_(2, d_same.topk(k, dim=-1, largest=False).indices, True)
+
+    elif cross:
+        d_cross = dist2.masked_fill(~opp_team, INF)
+        adj.scatter_(2, d_cross.topk(k, dim=-1, largest=False).indices, True)
+
+    else:
+        # plain knn — no team filter
+        d = dist2.clone()
+        d.diagonal(dim1=1, dim2=2).fill_(INF)
+        adj.scatter_(2, d.topk(k, dim=-1, largest=False).indices, True)
+
+    return adj
+
+# force ball carrier to act as hub node
+# every player has an edge to/from the ball carrier
+def _add_hub(adj: Tensor, bc: Tensor) -> Tensor:
+    b, n, _ = adj.shape
+    bcb = (bc > 0.5).unsqueeze(1).expand(b, n, n)
+    return adj | bcb | bcb.transpose(1, 2)
+
+
+def build_adjacency_torch(side: Tensor, bc: Tensor, pos: Tensor, knn_k: int, topology: str) -> Tensor:
     """Batched (B, N, N) boolean adjacency from per-player `side` (+1/-1) and `bc` (0/1).
 
     Mirrors src/graphs.build_adjacency but in torch, and ALWAYS adds self-loops so no
@@ -511,6 +570,26 @@ def build_adjacency_torch(side: Tensor, bc: Tensor, topology: str) -> Tensor:
     elif topology == "hub":
         bcb = bc > 0.5
         adj = bcb.unsqueeze(2) | bcb.unsqueeze(1)  # either endpoint is the ball carrier
+
+    # knn specific topology
+    elif topology == "knn_same":
+        adj = _knn_adj(pos, side, k=knn_k, cross=False, same=True)  # same team
+    elif topology == "knn_cross":
+        adj = _knn_adj(pos, side, k=knn_k, cross=True,  same=False) # opp team
+    elif topology == "knn_hybrid":
+        adj = _knn_adj(pos, side, k=knn_k//2, cross=True,  same=True)  # k same team & k opp team
+    elif topology == "knn":
+        adj = _knn_adj(pos, side, k=knn_k, cross=False, same=False) # normal knn
+    # knn with ball carrier connection guaranteed
+    elif topology == "knn_same_hub":
+        adj = _add_hub(_knn_adj(pos, side, k=knn_k, cross=False, same=True),  bc)
+    elif topology == "knn_cross_hub":
+        adj = _add_hub(_knn_adj(pos, side, k=knn_k, cross=True,  same=False), bc)
+    elif topology == "knn_hybrid_hub":
+        adj = _add_hub(_knn_adj(pos, side, k=knn_k//2, cross=True,  same=True),  bc)
+    elif topology == "knn_hub":
+        adj = _add_hub(_knn_adj(pos, side, k=knn_k, cross=False, same=False), bc)
+
     else:
         raise ValueError(f"unknown topology {topology!r}")
     eye = torch.eye(n, dtype=torch.bool, device=side.device).unsqueeze(0)
@@ -584,8 +663,10 @@ class GraphModel(nn.Module):
         dropout: float = 0.3,
         topology: str = "bipartite",
         edge_features: bool = True,
+        knn_k: int = 4
     ):
         super().__init__()
+        self.knn_k = knn_k
         self.topology = topology
         self.use_edge_features = edge_features
         num_heads = min(16, max(2, 2 * round(model_dim / 64)))
@@ -595,6 +676,7 @@ class GraphModel(nn.Module):
             "num_heads": num_heads,
             "topology": topology,
             "edge_features": int(edge_features),
+            "knn_k": knn_k,
         }
         self.feature_norm_layer = nn.BatchNorm1d(feature_len)
         self.feature_embedding_layer = nn.Sequential(
@@ -607,7 +689,7 @@ class GraphModel(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         # x: [B, 22, F] raw features; RAW_FEATURES = [x_rel, y_rel, vx, vy, ox, oy, side, is_ball_carrier]
         pos, vel, side, bc = x[..., 0:2], x[..., 2:4], x[..., 6], x[..., 7]
-        adj = build_adjacency_torch(side, bc, self.topology)
+        adj = build_adjacency_torch(side, bc, self.topology, self.knn_k)
         edge_feats = edge_features_torch(pos, vel) if self.use_edge_features else None
         h = self.feature_norm_layer(x.transpose(1, 2)).transpose(1, 2)
         h = self.feature_embedding_layer(h)

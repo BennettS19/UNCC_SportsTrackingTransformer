@@ -289,170 +289,6 @@ def _build_decoder(model_dim: int, dropout: float) -> nn.Sequential:
     )
 
 
-EDGE_FEATURE_DIM = 6  # [dx, dy, distance, dvx, dvy, closing_speed] per ordered pair
-
-
-def _knn_adj(pos: Tensor, side: Tensor, k: int, cross: bool, same: bool) -> Tensor:
-    '''
-    knn topology help feature to construct knn adjacency matrix
-
-    Args:
-        pos: (B, N, 2) player coords
-        side: (B, N) team indicator (+1 = off, -1 = def)
-        k: number of nearest neighbors to connect
-        cross: allow opponent connections
-        same: allow teammate connections
-
-    Return:
-        adj: (B, N, N) boolean adjacency matrix
-            adj[b, i, j] = True if player i is connected to player j
-    '''
-    B, N, _ = pos.shape
-    diff = pos.unsqueeze(2) - pos.unsqueeze(1)  # pairwise distance diff between player i and j
-    dist2 = (diff ** 2).sum(-1)     # (B, N, N) Squared Euclidean distance matrix
-    INF = float('inf')
-
-    same_team = (side.unsqueeze(2) * side.unsqueeze(1)) > 0
-    opp_team  = ~same_team
-
-    adj = torch.zeros(B, N, N, dtype=torch.bool, device=pos.device) # initialize adjacency matrix
-
-    if same and cross:
-        # knn_hybrid: k nearest same + k nearest cross
-
-        # sets non-teammate distances to infinity (can't be kNN)
-        d_same = dist2.masked_fill(~same_team, INF)
-
-        # diagonal set to infinity (can't be kNN of self)
-        d_same.diagonal(dim1=1, dim2=2).fill_(INF)
-
-        # find indices of kNNs and write the edges into adj (connect player to kNNs)
-        adj.scatter_(2, d_same.topk(k, dim=-1, largest=False).indices, True)    # (B, N, N)
-
-        # repeat for opposite-team neighbors
-        d_cross = dist2.masked_fill(~opp_team, INF)
-        adj.scatter_(2, d_cross.topk(k, dim=-1, largest=False).indices, True)
-
-    elif same:
-        # same-team kNN only
-        d_same = dist2.masked_fill(~same_team, INF)
-        d_same.diagonal(dim1=1, dim2=2).fill_(INF)
-        adj.scatter_(2, d_same.topk(k, dim=-1, largest=False).indices, True)
-
-    elif cross:
-        # opponent kNN only
-        d_cross = dist2.masked_fill(~opp_team, INF)
-        adj.scatter_(2, d_cross.topk(k, dim=-1, largest=False).indices, True)
-
-    else:
-        # plain knn — no team filter
-        d = dist2.clone()
-        d.diagonal(dim1=1, dim2=2).fill_(INF)
-        adj.scatter_(2, d.topk(k, dim=-1, largest=False).indices, True)
-
-    return adj
-
-def _add_hub(adj: Tensor, bc: Tensor) -> Tensor:
-    """
-    Force ball carrier to act as hub node.
-    Every player has an edge to/from the ball carrier"""
-    b, n, _ = adj.shape
-    bcb = (bc > 0.5).unsqueeze(1).expand(b, n, n)
-    # returns original edges and edges to/from ball carrier
-    return adj | bcb | bcb.transpose(1, 2) 
-
-
-def build_adjacency_torch(side: Tensor, bc: Tensor, pos: Tensor, knn_k: int, topology: str) -> Tensor:
-    """Batched (B, N, N) boolean adjacency from per-player `side` (+1/-1) and `bc` (0/1).
-
-    Mirrors src/graphs.build_adjacency but in torch, and always adds self-loops so no
-    node has a fully-masked attention row (and so `full` matches a standard Transformer,
-    whose self-attention includes the token itself).
-    """
-    b, n = side.shape
-    if topology == "full":
-        adj = torch.ones(b, n, n, dtype=torch.bool, device=side.device)
-    elif topology == "bipartite":
-        adj = (side.unsqueeze(2) * side.unsqueeze(1)) < 0  # opposite teams
-    elif topology == "hub":
-        bcb = bc > 0.5
-        adj = bcb.unsqueeze(2) | bcb.unsqueeze(1)  # either endpoint is the ball carrier
-
-    # knn specific topology
-    elif topology == "knn_same":
-        adj = _knn_adj(pos, side, k=knn_k, cross=False, same=True)  # same team
-    elif topology == "knn_cross":
-        adj = _knn_adj(pos, side, k=knn_k, cross=True,  same=False) # opp team
-    elif topology == "knn_hybrid":
-        adj = _knn_adj(pos, side, k=knn_k//2, cross=True,  same=True)  # k same team & k opp team
-    elif topology == "knn":
-        adj = _knn_adj(pos, side, k=knn_k, cross=False, same=False) # normal knn
-
-    # knn with ball carrier connection guaranteed
-    elif topology == "knn_same_hub":
-        adj = _add_hub(_knn_adj(pos, side, k=knn_k, cross=False, same=True),  bc)
-    elif topology == "knn_cross_hub":
-        adj = _add_hub(_knn_adj(pos, side, k=knn_k, cross=True,  same=False), bc)
-    elif topology == "knn_hybrid_hub":
-        adj = _add_hub(_knn_adj(pos, side, k=knn_k//2, cross=True,  same=True),  bc)
-    elif topology == "knn_hub":
-        adj = _add_hub(_knn_adj(pos, side, k=knn_k, cross=False, same=False), bc)
-
-    else:
-        raise ValueError(f"unknown topology {topology!r}")
-    eye = torch.eye(n, dtype=torch.bool, device=side.device).unsqueeze(0)
-    return adj | eye
-
-
-def edge_features_torch(pos: Tensor, vel: Tensor) -> Tensor:
-    """(B, N, N, 6) physical edge features: relative position, distance, relative velocity, closing speed."""
-    delta = pos.unsqueeze(1) - pos.unsqueeze(2)  # [b,i,j] = pos_j - pos_i  -> (B,N,N,2)
-    relv = vel.unsqueeze(1) - vel.unsqueeze(2)
-    dist = torch.linalg.vector_norm(delta, dim=-1, keepdim=True)  # (B,N,N,1)
-    closing = -(delta * relv).sum(-1, keepdim=True) / dist.clamp(min=1e-6)  # positive = converging
-    return torch.cat([delta, dist, relv, closing], dim=-1)
-
-
-class GATLayer(nn.Module):
-    """Masked multi-head attention with an optional additive edge-feature bias + FFN.
-
-    This is exactly a Transformer encoder layer plus (a) an adjacency mask (-inf on
-    non-edges) and (b) a per-head scalar bias projected from the edge features. With
-    `full` topology and no edge features it reduces to standard self-attention.
-    """
-
-    def __init__(self, model_dim: int, num_heads: int, dropout: float, edge_dim: int = 0):
-        super().__init__()
-        self.num_heads = num_heads
-        self.head_dim = model_dim // num_heads
-        self.q = nn.Linear(model_dim, model_dim)
-        self.k = nn.Linear(model_dim, model_dim)
-        self.v = nn.Linear(model_dim, model_dim)
-        self.o = nn.Linear(model_dim, model_dim)
-        self.edge_proj = nn.Linear(edge_dim, num_heads) if edge_dim > 0 else None
-        self.norm1 = nn.LayerNorm(model_dim)
-        self.norm2 = nn.LayerNorm(model_dim)
-        self.ff = nn.Sequential(
-            nn.Linear(model_dim, model_dim * 4), nn.GELU(), nn.Dropout(dropout), nn.Linear(model_dim * 4, model_dim)
-        )
-        self.drop = nn.Dropout(dropout)
-
-    def forward(self, h: Tensor, adj: Tensor, edge_feats: Tensor | None) -> Tensor:
-        b, n, _ = h.shape
-        q = self.q(h).view(b, n, self.num_heads, self.head_dim).transpose(1, 2)  # B,H,N,d
-        k = self.k(h).view(b, n, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v(h).view(b, n, self.num_heads, self.head_dim).transpose(1, 2)
-        logits = (q @ k.transpose(-2, -1)) / (self.head_dim**0.5)  # B,H,N,N
-        if self.edge_proj is not None and edge_feats is not None:
-            logits = logits + self.edge_proj(edge_feats).permute(0, 3, 1, 2)  # per-head edge bias
-        logits = logits.masked_fill(~adj.unsqueeze(1), float("-inf"))
-        attn = self.drop(torch.softmax(logits, dim=-1))
-        out = (attn @ v).transpose(1, 2).reshape(b, n, -1)  # B,N,M
-        h = self.norm1(h + self.drop(self.o(out)))
-        h = self.norm2(h + self.drop(self.ff(h)))
-        return h
-
-
 class WindowedTransformer(nn.Module):
     """
     Non-recurrent temporal control. Each player's T-frame window is flattened into a
@@ -656,6 +492,225 @@ class HybridST(nn.Module):
         x = squeeze(self.player_pooling_layer(x.permute(0, 2, 1)), -1)  # pool players -> [B, model_dim]
         return self.decoder(x)
 
+
+EDGE_FEATURE_DIM = 6  # [dx, dy, distance, dvx, dvy, closing_speed] per ordered pair
+
+
+def _knn_adj(pos: Tensor, side: Tensor, k: int, cross: bool, same: bool) -> Tensor:
+    '''
+    knn topology help feature to construct knn adjacency matrix
+
+    Args:
+        pos: (B, N, 2) player coords
+        side: (B, N) team indicator (+1 = off, -1 = def)
+        k: number of nearest neighbors to connect
+        cross: allow opponent connections
+        same: allow teammate connections
+
+    Return:
+        adj: (B, N, N) boolean adjacency matrix
+            adj[b, i, j] = True if player i is connected to player j
+    '''
+    B, N, _ = pos.shape
+    diff = pos.unsqueeze(2) - pos.unsqueeze(1)  # pairwise distance diff between player i and j
+    dist2 = (diff ** 2).sum(-1)     # (B, N, N) Squared Euclidean distance matrix
+    INF = float('inf')
+
+    same_team = (side.unsqueeze(2) * side.unsqueeze(1)) > 0
+    opp_team  = ~same_team
+
+    adj = torch.zeros(B, N, N, dtype=torch.bool, device=pos.device) # initialize adjacency matrix
+
+    if same and cross:
+        # knn_hybrid: k nearest same + k nearest cross
+
+        # sets non-teammate distances to infinity (can't be kNN)
+        d_same = dist2.masked_fill(~same_team, INF)
+
+        # diagonal set to infinity (can't be kNN of self)
+        d_same.diagonal(dim1=1, dim2=2).fill_(INF)
+
+        # find indices of kNNs and write the edges into adj (connect player to kNNs)
+        adj.scatter_(2, d_same.topk(k, dim=-1, largest=False).indices, True)    # (B, N, N)
+
+        # repeat for opposite-team neighbors
+        d_cross = dist2.masked_fill(~opp_team, INF)
+        adj.scatter_(2, d_cross.topk(k, dim=-1, largest=False).indices, True)
+
+    elif same:
+        # same-team kNN only
+        d_same = dist2.masked_fill(~same_team, INF)
+        d_same.diagonal(dim1=1, dim2=2).fill_(INF)
+        adj.scatter_(2, d_same.topk(k, dim=-1, largest=False).indices, True)
+
+    elif cross:
+        # opponent kNN only
+        d_cross = dist2.masked_fill(~opp_team, INF)
+        adj.scatter_(2, d_cross.topk(k, dim=-1, largest=False).indices, True)
+
+    else:
+        # plain knn — no team filter
+        d = dist2.clone()
+        d.diagonal(dim1=1, dim2=2).fill_(INF)
+        adj.scatter_(2, d.topk(k, dim=-1, largest=False).indices, True)
+
+    return adj
+
+def _add_hub(adj: Tensor, bc: Tensor) -> Tensor:
+    """
+    Force ball carrier to act as hub node.
+    Every player has an edge to/from the ball carrier"""
+    b, n, _ = adj.shape
+    bcb = (bc > 0.5).unsqueeze(1).expand(b, n, n)
+    # returns original edges and edges to/from ball carrier
+    return adj | bcb | bcb.transpose(1, 2) 
+
+
+def build_adjacency_torch(side: Tensor, bc: Tensor, pos: Tensor, knn_k: int, topology: str) -> Tensor:
+    """Batched (B, N, N) boolean adjacency from per-player `side` (+1/-1) and `bc` (0/1).
+
+    Mirrors src/graphs.build_adjacency but in torch, and always adds self-loops so no
+    node has a fully-masked attention row (and so `full` matches a standard Transformer,
+    whose self-attention includes the token itself).
+    """
+    b, n = side.shape
+    if topology == "full":
+        adj = torch.ones(b, n, n, dtype=torch.bool, device=side.device)
+    elif topology == "bipartite":
+        adj = (side.unsqueeze(2) * side.unsqueeze(1)) < 0  # opposite teams
+    elif topology == "hub":
+        bcb = bc > 0.5
+        adj = bcb.unsqueeze(2) | bcb.unsqueeze(1)  # either endpoint is the ball carrier
+
+    # knn specific topology
+    elif topology == "knn_same":
+        adj = _knn_adj(pos, side, k=knn_k, cross=False, same=True)  # same team
+    elif topology == "knn_cross":
+        adj = _knn_adj(pos, side, k=knn_k, cross=True,  same=False) # opp team
+    elif topology == "knn_hybrid":
+        adj = _knn_adj(pos, side, k=knn_k//2, cross=True,  same=True)  # k same team & k opp team
+    elif topology == "knn":
+        adj = _knn_adj(pos, side, k=knn_k, cross=False, same=False) # normal knn
+
+    # knn with ball carrier connection guaranteed
+    elif topology == "knn_same_hub":
+        adj = _add_hub(_knn_adj(pos, side, k=knn_k, cross=False, same=True),  bc)
+    elif topology == "knn_cross_hub":
+        adj = _add_hub(_knn_adj(pos, side, k=knn_k, cross=True,  same=False), bc)
+    elif topology == "knn_hybrid_hub":
+        adj = _add_hub(_knn_adj(pos, side, k=knn_k//2, cross=True,  same=True),  bc)
+    elif topology == "knn_hub":
+        adj = _add_hub(_knn_adj(pos, side, k=knn_k, cross=False, same=False), bc)
+
+    else:
+        raise ValueError(f"unknown topology {topology!r}")
+    eye = torch.eye(n, dtype=torch.bool, device=side.device).unsqueeze(0)
+    return adj | eye
+
+
+def edge_features_torch(pos: Tensor, vel: Tensor) -> Tensor:
+    """(B, N, N, 6) physical edge features: relative position, distance, relative velocity, closing speed."""
+    delta = pos.unsqueeze(1) - pos.unsqueeze(2)  # [b,i,j] = pos_j - pos_i  -> (B,N,N,2)
+    relv = vel.unsqueeze(1) - vel.unsqueeze(2)
+    dist = torch.linalg.vector_norm(delta, dim=-1, keepdim=True)  # (B,N,N,1)
+    closing = -(delta * relv).sum(-1, keepdim=True) / dist.clamp(min=1e-6)  # positive = converging
+    return torch.cat([delta, dist, relv, closing], dim=-1)
+
+
+class GATLayer(nn.Module):
+    """Masked multi-head attention with an optional additive edge-feature bias + FFN.
+
+    This is exactly a Transformer encoder layer plus (a) an adjacency mask (-inf on
+    non-edges) and (b) a per-head scalar bias projected from the edge features. With
+    `full` topology and no edge features it reduces to standard self-attention.
+    """
+
+    def __init__(self, model_dim: int, num_heads: int, dropout: float, edge_dim: int = 0):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = model_dim // num_heads
+        self.q = nn.Linear(model_dim, model_dim)
+        self.k = nn.Linear(model_dim, model_dim)
+        self.v = nn.Linear(model_dim, model_dim)
+        self.o = nn.Linear(model_dim, model_dim)
+        self.edge_proj = nn.Linear(edge_dim, num_heads) if edge_dim > 0 else None
+        self.norm1 = nn.LayerNorm(model_dim)
+        self.norm2 = nn.LayerNorm(model_dim)
+        self.ff = nn.Sequential(
+            nn.Linear(model_dim, model_dim * 4), nn.GELU(), nn.Dropout(dropout), nn.Linear(model_dim * 4, model_dim)
+        )
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, h: Tensor, adj: Tensor, edge_feats: Tensor | None) -> Tensor:
+        b, n, _ = h.shape
+        q = self.q(h).view(b, n, self.num_heads, self.head_dim).transpose(1, 2)  # B,H,N,d
+        k = self.k(h).view(b, n, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v(h).view(b, n, self.num_heads, self.head_dim).transpose(1, 2)
+        logits = (q @ k.transpose(-2, -1)) / (self.head_dim**0.5)  # B,H,N,N
+        if self.edge_proj is not None and edge_feats is not None:
+            logits = logits + self.edge_proj(edge_feats).permute(0, 3, 1, 2)  # per-head edge bias
+        logits = logits.masked_fill(~adj.unsqueeze(1), float("-inf"))
+        attn = self.drop(torch.softmax(logits, dim=-1))
+        out = (attn @ v).transpose(1, 2).reshape(b, n, -1)  # B,N,M
+        h = self.norm1(h + self.drop(self.o(out)))
+        h = self.norm2(h + self.drop(self.ff(h)))
+        return h
+
+
+class GraphModel(nn.Module):
+    """GNN over the 22 players for single-frame tackle prediction.
+ 
+    A generalization of SportsTransformer: choose the edge `topology` (full / bipartite /
+    hub / knn family) and whether to feed explicit physical `edge_features`.
+    Permutation-equivariant (shared weights + symmetric aggregation), mean-pooled to the
+    shared decoder head.
+ 
+    Input: [batch, 22, feature_len] (raw features) -> [batch, 2].
+    """
+ 
+    def __init__(
+        self,
+        feature_len: int,
+        model_dim: int = 128,
+        num_layers: int = 2,
+        dropout: float = 0.3,
+        topology: str = "bipartite",
+        edge_features: bool = True,
+        knn_k: int = 4,
+    ):
+        super().__init__()
+        self.knn_k = knn_k
+        self.topology = topology
+        self.use_edge_features = edge_features
+        num_heads = min(16, max(2, 2 * round(model_dim / 64)))
+        self.hyperparams = {
+            "model_dim": model_dim,
+            "num_layers": num_layers,
+            "num_heads": num_heads,
+            "topology": topology,
+            "edge_features": int(edge_features),
+            "knn_k": knn_k,
+        }
+        self.feature_norm_layer = nn.BatchNorm1d(feature_len)
+        self.feature_embedding_layer = nn.Sequential(
+            nn.Linear(feature_len, model_dim), nn.ReLU(), nn.LayerNorm(model_dim), nn.Dropout(dropout)
+        )
+        edge_dim = EDGE_FEATURE_DIM if edge_features else 0
+        self.layers = nn.ModuleList([GATLayer(model_dim, num_heads, dropout, edge_dim) for _ in range(num_layers)])
+        self.decoder = _build_decoder(model_dim, dropout)
+ 
+    def forward(self, x: Tensor) -> Tensor:
+        # x: [B, 22, F] raw features; RAW_FEATURES = [x_rel, y_rel, vx, vy, ox, oy, side, is_ball_carrier]
+        pos, vel, side, bc = x[..., 0:2], x[..., 2:4], x[..., 6], x[..., 7]
+        adj = build_adjacency_torch(side, bc, pos, self.knn_k, self.topology)
+        edge_feats = edge_features_torch(pos, vel) if self.use_edge_features else None
+        h = self.feature_norm_layer(x.transpose(1, 2)).transpose(1, 2)
+        h = self.feature_embedding_layer(h)
+        for layer in self.layers:
+            h = layer(h, adj, edge_feats)
+        return self.decoder(h.mean(dim=1))
+
+
 class STGNN_TS(nn.Module):
     """
     Time -> Space with GAT. A shared single-layer GRU encodes each player's T-frame
@@ -778,10 +833,10 @@ class STGNN_ST(nn.Module):
 
         # Build adjacency per frame — fold time into batch, extract pos/vel/side/bc
         x_flat = x.reshape(B * T, P, F)
-        pos  = x_flat[..., 0:2]
-        vel  = x_flat[..., 2:4]
+        pos = x_flat[..., 0:2]
+        vel = x_flat[..., 2:4]
         side = x_flat[..., 6]
-        bc   = x_flat[..., 7]
+        bc = x_flat[..., 7]
         adj = build_adjacency_torch(side, bc, pos, self.knn_k, self.topology)  # [B*T, P, P]
         edge_feats = edge_features_torch(pos, vel) if self.use_edge_features else None
 
@@ -796,59 +851,6 @@ class STGNN_ST(nn.Module):
         h = h_n[-1].reshape(B, P, -1)  # [B, P, model_dim]
         h = squeeze(self.player_pooling_layer(h.permute(0, 2, 1)), -1)  # [B, model_dim]
         return self.decoder(h)
-    
-
-class GraphModel(nn.Module):
-    """GNN over the 22 players for single-frame tackle prediction.
-
-    A generalization of SportsTransformer: choose the edge `topology` (full / bipartite /
-    hub) and whether to feed explicit physical `edge_features`. Permutation-equivariant
-    (shared weights + symmetric aggregation), mean-pooled to the shared decoder head.
-
-    Input: [batch, 22, feature_len] (raw features) -> [batch, 2].
-    """
-
-    def __init__(
-        self,
-        feature_len: int,
-        model_dim: int = 128,
-        num_layers: int = 2,
-        dropout: float = 0.3,
-        topology: str = "bipartite",
-        edge_features: bool = True,
-        knn_k: int = 4
-    ):
-        super().__init__()
-        self.knn_k = knn_k
-        self.topology = topology
-        self.use_edge_features = edge_features
-        num_heads = min(16, max(2, 2 * round(model_dim / 64)))
-        self.hyperparams = {
-            "model_dim": model_dim,
-            "num_layers": num_layers,
-            "num_heads": num_heads,
-            "topology": topology,
-            "edge_features": int(edge_features),
-            "knn_k": knn_k,
-        }
-        self.feature_norm_layer = nn.BatchNorm1d(feature_len)
-        self.feature_embedding_layer = nn.Sequential(
-            nn.Linear(feature_len, model_dim), nn.ReLU(), nn.LayerNorm(model_dim), nn.Dropout(dropout)
-        )
-        edge_dim = EDGE_FEATURE_DIM if edge_features else 0
-        self.layers = nn.ModuleList([GATLayer(model_dim, num_heads, dropout, edge_dim) for _ in range(num_layers)])
-        self.decoder = _build_decoder(model_dim, dropout)
-
-    def forward(self, x: Tensor) -> Tensor:
-        # x: [B, 22, F] raw features; RAW_FEATURES = [x_rel, y_rel, vx, vy, ox, oy, side, is_ball_carrier]
-        pos, vel, side, bc = x[..., 0:2], x[..., 2:4], x[..., 6], x[..., 7]
-        adj = build_adjacency_torch(side, bc, pos, self.knn_k, self.topology)
-        edge_feats = edge_features_torch(pos, vel) if self.use_edge_features else None
-        h = self.feature_norm_layer(x.transpose(1, 2)).transpose(1, 2)
-        h = self.feature_embedding_layer(h)
-        for layer in self.layers:
-            h = layer(h, adj, edge_feats)
-        return self.decoder(h.mean(dim=1))
 
 
 class LitModel(LightningModule):
@@ -922,12 +924,25 @@ class LitModel(LightningModule):
                     model_dim=model_dim,
                     num_layers=num_layers,
                     dropout=dropout,
+                    window_length=window_length,
                 )
                 self.example_input_array = (
                     torch.randn((batch_size, 22, self.feature_len))
                     if self.model_type == "transformer"
-                    else torch.randn((batch_size, 10, 11, self.feature_len))
+                    else torch.randn((batch_size, window_length, 22, self.feature_len))
                 )
+        else:
+            self.model = self.model_class(
+                feature_len=self.feature_len,
+                model_dim=model_dim,
+                num_layers=num_layers,
+                dropout=dropout,
+            )
+            self.example_input_array = (
+                torch.randn((batch_size, 22, self.feature_len))
+                if self.model_type == "transformer"
+                else torch.randn((batch_size, 10, 11, self.feature_len))
+            )
 
         self.learning_rate = learning_rate
         self.num_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
